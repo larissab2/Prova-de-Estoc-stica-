@@ -1,0 +1,70 @@
+###############################################################################
+# PROVA – 1ª QUESTÃO – Monte Carlo: eficiência dos testes KS, AD e SW
+# População geradora: Normal(0,1)   |   1000 séries por tamanho n   |   alfa = 5%
+# H0: a amostra vem da Normal(0,1)  ->  como H0 é VERDADEIRA, toda rejeição é erro tipo I
+# NDC = nº de decisões corretas (aceitar H0)   NDE = nº de decisões erradas (rejeitar H0)
+###############################################################################
+rm(list = ls())
+set.seed(13679821)
+
+## Pasta onde saem os resultados (mude se quiser; ou use Session > Set Working Directory)
+dir.create("saida_prova_q1", showWarnings = FALSE)
+
+nsim   <- 1000                       # nº de séries por tamanho de amostra
+tam    <- c(10, 20, 30, 50, 75, 100) # tamanhos de amostra
+alfa   <- 0.05
+
+## ---- Anderson-Darling para distribuição totalmente especificada (Normal(0,1)) ----
+## A2 = -n - (1/n) * soma[(2i-1) * (ln F(x_i) + ln(1 - F(x_n+1-i)))]
+## Valor crítico (5%) para parâmetros conhecidos: 2,492 (Anderson & Darling, 1954)
+ad_stat <- function(x) {
+  n <- length(x); x <- sort(x); F <- pnorm(x)
+  F <- pmin(pmax(F, 1e-15), 1 - 1e-15)          # evita log(0)
+  i <- 1:n
+  -n - mean((2*i - 1) * (log(F) + log(1 - rev(F))))
+}
+A2_crit <- 2.492
+
+## ---- Monte Carlo ----
+rejeita <- array(NA, c(nsim, length(tam), 3),
+                 dimnames = list(NULL, paste0("n=", tam), c("KS", "AD", "SW")))
+for (j in seq_along(tam)) {
+  for (i in 1:nsim) {
+    x <- rnorm(tam[j], mean = 0, sd = 1)                 # amostra da Normal(0,1)
+    rejeita[i, j, "KS"] <- ks.test(x, "pnorm", 0, 1)$p.value < alfa
+    rejeita[i, j, "AD"] <- ad_stat(x) > A2_crit
+    rejeita[i, j, "SW"] <- shapiro.test(x)$p.value < alfa
+  }
+}
+
+## ---- (a) Tabela NDC / NDE ----
+NDE <- apply(rejeita, c(2, 3), sum)        # linhas = n, colunas = teste
+NDC <- nsim - NDE
+tab <- data.frame(Teste = rep(c("Kolmogorov-Smirnov", "Anderson-Darling", "Shapiro-Wilk"), each = 1))
+for (j in seq_along(tam)) {
+  tab[[paste0("NDC_n", tam[j])]] <- NDC[j, c("KS", "AD", "SW")]
+  tab[[paste0("NDE_n", tam[j])]] <- NDE[j, c("KS", "AD", "SW")]
+}
+print(tab, row.names = FALSE)
+write.csv(tab, "saida_prova_q1/Q1a_tabela_NDC_NDE.csv", row.names = FALSE)
+
+## ---- (b) Gráfico: tamanho da amostra x % de decisões erradas ----
+perc <- 100 * NDE / nsim
+colnames(perc) <- c("Kolmogorov-Smirnov", "Anderson-Darling", "Shapiro-Wilk")
+print(round(perc, 1))
+write.csv(data.frame(n = tam, round(perc, 1), check.names = FALSE),
+          "saida_prova_q1/Q1b_percentual_NDE.csv", row.names = FALSE)
+
+png("saida_prova_q1/Q1b_percentual_NDE.png", width = 900, height = 560, res = 120)
+cores <- c("blue", "red", "darkgreen"); pch <- c(16, 17, 15)
+matplot(tam, perc, type = "b", lty = 1, lwd = 2, col = cores, pch = pch,
+        xlab = "Tamanho da amostra (n)", ylab = "Decisões erradas (NDE) (%)",
+        main = "Erro tipo I dos testes de aderência – Normal(0,1)",
+        ylim = c(0, max(10, max(perc) * 1.2)), xaxt = "n")
+axis(1, at = tam)
+abline(h = 100 * alfa, lty = 2, col = "gray40")           # nível de significância nominal (5%)
+legend("topright", c(colnames(perc), "Nível nominal (5%)"), col = c(cores, "gray40"),
+       lty = c(1, 1, 1, 2), pch = c(pch, NA), lwd = 2, bty = "n")
+dev.off()
+cat("\nResultados salvos na pasta 'saida_prova_q1'.\n")
+
