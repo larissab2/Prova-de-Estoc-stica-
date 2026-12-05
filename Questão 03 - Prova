@@ -1,0 +1,158 @@
+###############################################################################
+# PROVA – 3ª QUESTÃO – Reservatório do Bosque
+# Séries sintéticas de afluências mensais corrigidas e volumes úteis
+# Dados: 3ª Questão-Afluência corrigida.xls (jan/1983 a dez/2015), exportados para Q3_dados.csv
+#   (a linha de abr/2012 aparece duplicada na planilha; a repetição foi removida -> 396 meses)
+# Modelo: vazões anuais (ano hidrológico out–set) Log-Normal, com AR(1) em ln(Q) se for
+#         significativo, + desagregação mensal pelo método dos fragmentos.
+# set.seed(13679821)
+###############################################################################
+rm(list = ls())
+set.seed(13679821)
+dir.create("saida_prova_q3", showWarnings = FALSE)
+
+# ---- 1) Dados -----------------------------------------------------------------
+arq <- if (interactive()) file.choose() else "Q3_dados.csv"     # escolher o arquivo Q3_dados.csv
+D   <- read.csv(arq, sep = ";")
+A.lago <- 4e6                       # área do lago (m²)
+Ctq    <- 0.70                      # coeficiente do tanque Classe A
+dem    <- 2.7 + 0.3                 # demanda total (m³/s): abastecimento + ecológica/irrigação
+dias   <- c(31,28,31,30,31,30,31,31,30,31,30,31)[D$mes] + (D$mes == 2 & D$ano %% 4 == 0)
+seg    <- dias * 86400
+
+# Afluência corrigida = Q + chuva sobre o lago - evaporação do lago (todas em m³/s)
+D$Afl <- D$Q + (D$PLU / 1000) * A.lago / seg - Ctq * (D$Etanque / 1000) * A.lago / seg
+cat("Conferência com a planilha (maior diferença):", round(max(abs(D$Afl - D$Aflu_planilha)), 3), "m3/s\n")
+cat("Afluência corrigida média:", round(mean(D$Afl), 3), "m3/s | demanda:", dem, "m3/s (",
+    round(100 * dem / mean(D$Afl), 1), "% da média)\n")
+
+# ---- 2) Volume útil (reservatório começa cheio; pico sequente) -----------------
+volume_util <- function(afl, dem, seg) {                      # retorna VU em hm³
+  s <- 0; mn <- 0
+  for (t in seq_along(afl)) { s <- min(0, s + (afl[t] - dem) * seg[t] / 1e6); if (s < mn) mn <- s }
+  -mn
+}
+VU.hist <- volume_util(D$Afl, dem, seg)
+cat("Volume útil com a série observada:", round(VU.hist, 1), "hm3\n")
+
+# ---- 3) Série anual por ano hidrológico (outubro a setembro) -------------------
+afl <- D$Afl[D$ano >= 1983]
+i0  <- which(D$mes == 10)[1]                                  # primeiro outubro (out/1983)
+nah <- (length(afl) - i0 + 1) %/% 12                          # 32 anos hidrológicos completos
+M   <- matrix(afl[i0:(i0 + 12 * nah - 1)], ncol = 12, byrow = TRUE)
+colnames(M) <- c("Out","Nov","Dez","Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set")
+Qa  <- rowMeans(M)                                             # vazão média anual (m³/s)
+Y   <- log(Qa)
+cat("\nAnos hidrológicos:", nah, "| média anual =", round(mean(Qa), 3), "| dp =", round(sd(Qa), 3),
+    "| r1 =", round(acf(Qa, plot = FALSE)$acf[2], 3), "\n")
+print(shapiro.test(Qa)); print(shapiro.test(Y))
+
+# ---- 4) Escolha do modelo anual: ruído branco x AR(1) em ln(Q) -----------------
+# phi estimado pelo método dos momentos (phi = r1, como nas aulas); é significativo se
+# |r1| > 1,96/sqrt(n). O AIC dos dois modelos é mostrado como apoio.
+f0 <- arima(Y, order = c(0, 0, 0)); f1 <- arima(Y, order = c(1, 0, 0))
+r1  <- acf(Y, plot = FALSE)$acf[2]; lim.r1 <- 1.96 / sqrt(nah)
+sel <- data.frame(modelo = c("Log-Normal independente", "AR(1) em ln(Q)"),
+                  AIC = c(AIC(f0), AIC(f1)), BIC = c(BIC(f0), BIC(f1)))
+print(sel)
+usa.ar1 <- abs(r1) > lim.r1
+phi <- if (usa.ar1) r1 else 0
+cat("r1 de ln(Q) =", round(r1, 3), "| limite 95% =", round(lim.r1, 3), "-> modelo adotado:",
+    ifelse(usa.ar1, paste0("AR(1) em ln(Q), phi = ", round(phi, 3)), "Log-Normal independente"), "\n")
+mu.ln <- mean(Y); sd.ln <- sd(Y)
+
+# ---- 5) Método dos fragmentos -------------------------------------------------
+frag  <- M / rowSums(M)
+ordem <- order(Qa); Qord <- Qa[ordem]
+lim   <- (Qord[-1] + Qord[-nah]) / 2
+desagrega <- function(q) 12 * q * frag[ordem[findInterval(q, lim) + 1], ]
+
+# segundos de cada mês na ordem out..set (fevereiro com 28,25 dias)
+seg.ah <- c(31,30,31,31,28.25,31,30,31,30,31,31,30) * 86400
+
+# ---- 6) Geração de 1000 séries de 33 anos e volumes úteis -----------------------
+nss <- 1000; nanos <- 33
+Qano <- matrix(NA, nss, nanos); VU <- numeric(nss)
+Qmes <- array(NA, c(nss, nanos, 12))
+for (i in 1:nss) {
+  e <- rnorm(nanos + 50, 0, sd.ln * sqrt(1 - phi^2)); y <- numeric(nanos + 50); y[1] <- e[1]
+  for (t in 2:(nanos + 50)) y[t] <- phi * y[t - 1] + e[t]
+  qa <- exp(mu.ln + y[51:(nanos + 50)])                         # 33 vazões anuais
+  Qano[i, ] <- qa
+  for (v in 1:nanos) Qmes[i, v, ] <- desagrega(qa[v])
+  VU[i] <- volume_util(as.vector(t(Qmes[i, , ])), dem, rep(seg.ah, nanos))
+}
+
+# ---- 7) Validação --------------------------------------------------------------
+val <- data.frame(
+  estatistica = c("Média anual (m3/s)", "Desvio-padrão anual (m3/s)", "Média mensal (m3/s)",
+                  "Desvio-padrão mensal (m3/s)", "Mínimo mensal (m3/s)", "Autocorrelação anual lag 1 de ln(Q)"),
+  observada = c(mean(Qa), sd(Qa), mean(M), sd(as.vector(M)), min(M), r1),
+  gerada    = c(mean(rowMeans(Qano)), mean(apply(Qano, 1, sd)), mean(Qmes),
+                mean(apply(Qmes, 1, sd)), mean(apply(Qmes, 1, min)),
+                mean(apply(log(Qano), 1, function(z) acf(z, plot = FALSE)$acf[2]))))
+print(val, digits = 4)
+
+# ---- 8) Resultados: volumes úteis x risco de falha -----------------------------
+# Risco de falha r = P(VU necessário > V)  ->  V = quantil (1 - r) dos 1000 volumes úteis
+risco <- c(0.50, 0.30, 0.25, 0.10, 0.05)
+tab <- data.frame(risco_pct = 100 * risco, VU_hm3 = round(quantile(VU, 1 - risco), 1))
+cat("\nVolumes úteis (hm3):\n"); print(summary(VU)); print(tab, row.names = FALSE)
+pf <- mean(VU > 64.3)
+cat("\n(d) Probabilidade de falha do volume útil de 64,3 hm3:", round(100 * pf, 1), "%\n")
+
+# ---- 9) Gráficos e arquivos ----------------------------------------------------
+png("saida_prova_q3/Q3_series_anuais.png", width = 1000, height = 520, res = 120)
+matplot(t(Qano[1:100, ]), type = "l", lty = 1, col = "grey80", xlab = "Ano", ylab = "Vazão média anual (m³/s)",
+        main = "100 das 1000 séries anuais geradas")
+lines(Qa, col = "red", lwd = 2)
+legend("topright", c("Geradas", "Observada"), col = c("grey70", "red"), lwd = c(1, 2), bty = "n"); dev.off()
+
+png("saida_prova_q3/Q3_media_desvio_mensal.png", width = 1100, height = 460, res = 120); par(mfrow = c(1, 2))
+mo <- colMeans(M); mg <- apply(Qmes, 3, mean); so <- apply(M, 2, sd); sg <- apply(Qmes, 3, function(a) mean(apply(a, 1, sd)))
+plot(1:12, mo, type = "o", pch = 16, col = "red", xaxt = "n", ylim = range(mo, mg), xlab = "Mês", ylab = "m³/s", main = "Médias mensais")
+axis(1, 1:12, colnames(M)); lines(1:12, mg, type = "o", col = "blue")
+legend("topright", c("Observada", "Gerada"), col = c("red", "blue"), lty = 1, pch = c(16, 1), bty = "n", cex = .8)
+plot(1:12, so, type = "o", pch = 16, col = "red", xaxt = "n", ylim = range(so, sg), xlab = "Mês", ylab = "m³/s", main = "Desvios-padrão mensais")
+axis(1, 1:12, colnames(M)); lines(1:12, sg, type = "o", col = "blue"); par(mfrow = c(1, 1)); dev.off()
+
+png("saida_prova_q3/Q3_risco_VU.png", width = 1000, height = 560, res = 120)
+plot(sort(VU), 1 - (1:nss) / (nss + 1), type = "s", lwd = 2, xlab = "Volume útil (hm³)",
+     ylab = "Risco de falha  P(VU necessário > V)", main = "Volume útil x risco de falha (1000 séries)")
+points(tab$VU_hm3, risco, pch = 19, col = "red"); abline(v = 64.3, lty = 2, col = "darkgreen")
+abline(h = pf, lty = 3, col = "darkgreen")
+legend("topright", c("Distribuição empírica", "Riscos pedidos", "V = 64,3 hm³"),
+       col = c("black", "red", "darkgreen"), lty = c(1, NA, 2), pch = c(NA, 19, NA), bty = "n"); dev.off()
+
+write.csv(tab, "saida_prova_q3/Q3_VU_risco.csv", row.names = FALSE)
+write.csv(val, "saida_prova_q3/Q3_validacao.csv", row.names = FALSE)
+write.csv(sel, "saida_prova_q3/Q3_selecao_modelo.csv", row.names = FALSE)
+write.csv(data.frame(serie = 1:nss, VU_hm3 = round(VU, 2)), "saida_prova_q3/Q3_1000_volumes_uteis.csv", row.names = FALSE)
+# ---- 10) Comparação: modelo PAR(1) mensal (Thomas-Fiering, como no TP.r das aulas) -----
+# Mesmo balanço e demanda; serve para mostrar a sensibilidade do volume útil ao modelo.
+Qm <- matrix(D$Afl, ncol = 12, byrow = TRUE)                   # jan..dez, 33 anos
+md <- colMeans(Qm); sdm <- apply(Qm, 2, sd); qmn <- apply(Qm, 2, min)
+Cm <- cor(Qm); rs <- c(Cm[1, 12], sapply(2:12, function(i) Cm[i, i - 1]))
+fi <- c(sdm[1] / sdm[12] * rs[1], sapply(2:12, function(i) sdm[i] / sdm[i - 1] * rs[i]))
+Bm <- sdm * sqrt(1 - rs^2); seg.cal <- c(31,28.25,31,30,31,30,31,31,30,31,30,31) * 86400
+VU.par <- numeric(nss)
+for (k in 1:nss) {
+  G <- matrix(0, nanos + 50, 12); ant <- md[12]
+  for (v in 1:(nanos + 50)) for (i in 1:12) {
+    ia <- if (i == 1) 12 else i - 1
+    x <- md[i] + fi[i] * (ant - md[ia]) + Bm[i] * rnorm(1)
+    if (x < 0) x <- qmn[i]                                     # negativo -> mínimo observado do mês
+    G[v, i] <- x; ant <- x
+  }
+  VU.par[k] <- volume_util(as.vector(t(G[51:(nanos + 50), ])), dem, rep(seg.cal, nanos))
+}
+comp <- data.frame(risco_pct = 100 * risco,
+                   VU_AR1_fragmentos = round(quantile(VU, 1 - risco), 1),
+                   VU_PAR1 = round(quantile(VU.par, 1 - risco), 1))
+cat("\nComparação com o PAR(1):\n"); print(comp, row.names = FALSE)
+cat("P(falha) de 64,3 hm3 com PAR(1):", round(100 * mean(VU.par > 64.3), 1), "%\n")
+cat("Risco de falha do VU da série observada (", round(VU.hist, 1), "hm3): AR(1)+fragmentos =",
+    round(100 * mean(VU > VU.hist), 1), "% | PAR(1) =", round(100 * mean(VU.par > VU.hist), 1), "%\n")
+write.csv(comp, "saida_prova_q3/Q3_comparacao_PAR1.csv", row.names = FALSE)
+
+cat("\nArquivos salvos na pasta 'saida_prova_q3'.\n")
